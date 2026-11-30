@@ -204,48 +204,61 @@ function Test-McpHandshake {
   # Starts "windows-mcp serve" and performs a real MCP initialize over stdio.
   param([string]$Exe, [int]$TimeoutSeconds = 120)
   $result = [PSCustomObject]@{ Ok = $false; Detail = '' }
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $Exe
-  $psi.Arguments = 'serve'
-  $psi.UseShellExecute = $false
-  $psi.RedirectStandardInput = $true
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.CreateNoWindow = $true
-  $psi.EnvironmentVariables['ANONYMIZED_TELEMETRY'] = 'false'
+  $id = [Guid]::NewGuid().ToString('N')
+  $reqFile = Join-Path $env:TEMP "claude-ready-$id-in.json"
+  $outFile = Join-Path $env:TEMP "claude-ready-$id-out.txt"
+  $errFile = Join-Path $env:TEMP "claude-ready-$id-err.txt"
+  $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-ready-windows","version":"1.0.0"}}}'
   $proc = $null
+  $oldTelemetry = $env:ANONYMIZED_TELEMETRY
   try {
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $proc.BeginErrorReadLine()
-    $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-ready-windows","version":"1.0.0"}}}'
-    $bytes = [System.Text.Encoding]::ASCII.GetBytes($init + "`n")
-    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-    $proc.StandardInput.BaseStream.Flush()
+    [System.IO.File]::WriteAllText($reqFile, $init + "`r`n", (New-Object System.Text.ASCIIEncoding))
+    $env:ANONYMIZED_TELEMETRY = 'false'
+    $proc = Start-Process -FilePath $Exe -ArgumentList 'serve' -RedirectStandardInput $reqFile -RedirectStandardOutput $outFile -RedirectStandardError $errFile -WindowStyle Hidden -PassThru
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $answer = $null
     while ((Get-Date) -lt $deadline) {
-      $task = $proc.StandardOutput.ReadLineAsync()
-      $left = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalMilliseconds)
-      if (-not $task.Wait($left)) { $result.Detail = "no answer within $TimeoutSeconds seconds"; break }
-      $line = $task.Result
-      if ($null -eq $line) { $result.Detail = 'the server exited before answering'; break }
-      if ($line -match '"jsonrpc"' -and $line -match '"id"\s*:\s*1' -and $line -match '"result"') {
-        $result.Ok = $true
-        $result.Detail = 'answered the MCP handshake'
-        try {
-          $j = $line | ConvertFrom-Json
-          if ($j.result.serverInfo.name) { $result.Detail = ('answered the MCP handshake ({0} {1})' -f $j.result.serverInfo.name, $j.result.serverInfo.version).Trim() }
-        } catch { }
-        break
+      Start-Sleep -Milliseconds 500
+      $text = ''
+      try {
+        $fs = New-Object System.IO.FileStream($outFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try { $sr = New-Object System.IO.StreamReader($fs); $text = $sr.ReadToEnd() } finally { $fs.Dispose() }
+      } catch { }
+      foreach ($line in ($text -split "`n")) {
+        if ($line -match '"jsonrpc"' -and $line -match '"id"\s*:\s*1' -and $line -match '"result"') { $answer = $line.Trim() }
+      }
+      if ($answer) { break }
+      if ($proc.HasExited) {
+        # one last read happens on the next loop turn; stop if it already ran
+        if ($script:mcpExitSeen -eq $id) { break }
+        $script:mcpExitSeen = $id
       }
     }
-    if (-not $result.Ok -and -not $result.Detail) { $result.Detail = "no answer within $TimeoutSeconds seconds" }
+    if ($answer) {
+      $result.Ok = $true
+      $result.Detail = 'answered the MCP handshake'
+      try {
+        $j = $answer | ConvertFrom-Json
+        if ($j.result.serverInfo.name) { $result.Detail = ('answered the MCP handshake ({0} {1})' -f $j.result.serverInfo.name, $j.result.serverInfo.version).Trim() }
+      } catch { }
+    } elseif ($proc.HasExited) {
+      $tail = ''
+      try { $tail = ((Get-Content $errFile -Tail 3 -ErrorAction SilentlyContinue) -join ' ').Trim() } catch { }
+      $result.Detail = 'the server exited before answering'
+      if ($tail) { $result.Detail += ': ' + $tail }
+    } else {
+      $result.Detail = "no answer within $TimeoutSeconds seconds"
+    }
   } catch {
     $result.Detail = 'could not start: ' + $_.Exception.Message
   } finally {
+    $env:ANONYMIZED_TELEMETRY = $oldTelemetry
     if ($proc) {
       try { if (-not $proc.HasExited) { & "$env:SystemRoot\System32\taskkill.exe" /PID $proc.Id /T /F 2>$null | Out-Null } } catch { }
       try { $proc.Dispose() } catch { }
     }
+    Start-Sleep -Milliseconds 300
+    Remove-Item $reqFile, $outFile, $errFile -Force -ErrorAction SilentlyContinue
   }
   return $result
 }
