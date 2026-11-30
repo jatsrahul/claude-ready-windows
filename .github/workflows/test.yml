@@ -1,0 +1,80 @@
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scripts parse cleanly (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in 'ClaudeReady.ps1', 'install.ps1') {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { $errors | ForEach-Object { Write-Host "$f : $_" }; $bad++ } else { Write-Host "$f parses" }
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path $f))
+            if ($bytes | Where-Object { $_ -gt 127 }) { Write-Host "$f has non-ASCII bytes"; $bad++ }
+          }
+          if ($bad) { exit 1 }
+      - name: Check mode on a fresh machine (read-only)
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ClaudeReady.ps1 -SkipDesktop -NoPause
+          Write-Host "exit code: $LASTEXITCODE"
+          if (Test-Path "$env:APPDATA\Claude\claude_desktop_config.json") { Write-Host 'check mode wrote a config file'; exit 1 }
+          exit 0
+      - name: Existing config with another server (must be kept)
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path "$env:APPDATA\Claude" -Force | Out-Null
+          $json = '{"theme":"dark","mcpServers":{"other-server":{"command":"C:\\tools\\other.exe","args":["run"]}}}'
+          [IO.File]::WriteAllText("$env:APPDATA\Claude\claude_desktop_config.json", $json, (New-Object Text.UTF8Encoding($true)))
+      - name: Fix mode
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ClaudeReady.ps1 -Fix -SkipDesktop -NoPause
+          Write-Host "exit code: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Check mode must now say READY
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ClaudeReady.ps1 -SkipDesktop -NoPause
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Config is correct
+        shell: powershell
+        run: |
+          $p = "$env:APPDATA\Claude\claude_desktop_config.json"
+          $bytes = [IO.File]::ReadAllBytes($p)
+          if ($bytes[0] -eq 239) { Write-Host 'config has a BOM'; exit 1 }
+          $c = [IO.File]::ReadAllText($p) | ConvertFrom-Json
+          Get-Content $p
+          if ($c.theme -ne 'dark') { Write-Host 'lost an existing setting'; exit 1 }
+          if (-not $c.mcpServers.'other-server') { Write-Host 'lost the other server'; exit 1 }
+          $e = $c.mcpServers.'windows-mcp'
+          if (-not $e -or -not (Test-Path $e.command) -or $e.args[0] -ne 'serve') { Write-Host 'windows-mcp entry is wrong'; exit 1 }
+          if (-not (Get-ChildItem "$env:APPDATA\Claude" -Filter '*.bak-*')) { Write-Host 'no backup was made'; exit 1 }
+          & "$env:USERPROFILE\.local\bin\claude.exe" --version
+          if ($LASTEXITCODE -ne 0) { Write-Host 'claude does not run'; exit 1 }
+      - name: Second fix run changes nothing and still passes
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ClaudeReady.ps1 -Fix -NoUpgrade -SkipDesktop -NoPause
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: One-line bootstrap (public repo only)
+        if: ${{ !github.event.repository.private }}
+        shell: powershell
+        env:
+          CLAUDE_READY_BRANCH: ${{ github.ref_name }}
+        run: |
+          & ([scriptblock]::Create((Invoke-RestMethod "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/install.ps1"))) -SkipDesktop -NoPause
+          if (-not (Test-Path "$env:USERPROFILE\claude-ready-windows\ClaudeReady.ps1")) { Write-Host 'bootstrap did not download the repo'; exit 1 }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
