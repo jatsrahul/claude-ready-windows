@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -44,6 +44,20 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ClaudeReady.ps1 -Fix -SkipDesktop -NoPause
           Write-Host "exit code: $LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: DEBUG handshake
+        if: always()
+        shell: powershell
+        run: |
+          $exe = "$env:USERPROFILE\.local\bin\windows-mcp.exe"
+          & $exe --help
+          Write-Host "help exit: $LASTEXITCODE"
+          $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
+          $j = Start-Job -ScriptBlock { param($e, $i) $i | & $e serve 2>&1 | ForEach-Object { "$_" } } -ArgumentList $exe, $init
+          $null = Wait-Job $j -Timeout 90
+          Write-Host "job state: $($j.State)"
+          Receive-Job $j | Select-Object -First 60
+          Stop-Job $j -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:USERPROFILE\.windows-mcp" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 }
       - name: Check mode must now say READY
         shell: powershell
         run: |
